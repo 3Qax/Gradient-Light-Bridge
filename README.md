@@ -132,7 +132,10 @@ Major firmware options:
 - `ARGB_LED_COUNT=<n>`: total number of physical LEDs on the data line.
 - `ARGB_ENDPOINT_COUNT=<n>`: number of logical gradient lights exposed to Hue.
 - `ARGB_ENDPOINT_LED_COUNT=<n>`: number of physical LEDs assigned to each endpoint.
-- `ARGB_COLOR_ORDER=GRB`: channel order for the LED protocol.
+- `ARGB_COLOR_ORDER=GRB`: channel order for the LED protocol (`RGB`/`GRB`/`BRG`/`RBG`/`GBR`/`BGR` for 3-channel strips, or `RGBW`/`GRBW`/`BRGW`/`RBGW`/`GBRW`/`BGRW`/`WRGB`/`WGRB` for 4-channel RGBW strips).
+- `ARGB_LED_CHIPSET=AUTO`: wire timing preset (`AUTO`, `WS2812`, or `SK6812`; `AUTO` picks `SK6812` for RGBW orders).
+- `ARGB_RGBW_WHITE_MODE=accurate`: RGBW white extraction mode (`accurate`, `brighter`, or `none`).
+- `ARGB_RGBW_WHITE_TEMP=CW`: physical `W` diode color temperature for white extraction (`WW` 3000K, `WW2700` 2700K, `NW` 4500K, or `CW` 6500K).
 - `ARGB_COLOR_CORRECTION_ENABLED=0|1`: enable FastLED-style correction.
 - `ARGB_COLOR_CORRECTION=<preset>`: correction preset, for example `TypicalLEDStrip`.
 - `ARGB_COLOR_TEMPERATURE=<preset>`: temperature preset, for example `Candle`.
