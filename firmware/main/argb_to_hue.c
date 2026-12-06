@@ -20,6 +20,7 @@
 
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
@@ -2133,7 +2134,7 @@ static void render_gradient_pixels(const gradient_color_t *colors,
     }
 }
 
-#define LOCAL_DYNAMIC_FRAME_MS          33
+#define LOCAL_DYNAMIC_FRAME_US          6250ULL /* 160 Hz locked refresh via esp_timer */
 #define LOCAL_DYNAMIC_MIN_CYCLE_SECONDS 1.5f
 #define LOCAL_DYNAMIC_MAX_CYCLE_SECONDS 90.0f
 #define LOCAL_FADE_UNIT_MS             100U
@@ -2148,14 +2149,14 @@ typedef struct {
     float scale;
     float offset;
     uint8_t effect_speed;
-    TickType_t started_tick;
+    int64_t started_us;
 } local_led_gradient_runtime_t;
 
 typedef struct {
     bool active;
     rgb_t start[ARGB_LED_COUNT];
     rgb_t target[ARGB_LED_COUNT];
-    TickType_t started_tick;
+    int64_t started_us;
     uint32_t duration_ms;
 } local_led_fade_runtime_t;
 
@@ -2165,6 +2166,8 @@ static rgb_t s_local_current_pixels[ARGB_LED_COUNT];
 static bool s_local_current_pixels_valid;
 static SemaphoreHandle_t s_local_animation_lock;
 static TaskHandle_t s_local_dynamic_task;
+static esp_timer_handle_t s_local_frame_timer;
+static bool s_local_frame_timer_running;
 
 static void local_led_ensure_dynamic_task(void);
 
@@ -2324,7 +2327,7 @@ static esp_err_t local_led_start_pixel_transition(uint8_t endpoint,
 
     local_led_current_pixels_locked(s_local_fade_runtime[idx].start, led_count);
     memcpy(s_local_fade_runtime[idx].target, target_pixels, led_count * sizeof(target_pixels[0]));
-    s_local_fade_runtime[idx].started_tick = xTaskGetTickCount();
+    s_local_fade_runtime[idx].started_us = esp_timer_get_time();
     s_local_fade_runtime[idx].duration_ms = duration_ms;
     s_local_fade_runtime[idx].active = true;
     local_led_give_animation_lock();
@@ -2359,20 +2362,28 @@ static float local_dynamic_cycle_seconds(uint8_t effect_speed)
             remaining_ratio);
 }
 
-static float local_dynamic_offset(const local_led_gradient_runtime_t *state, TickType_t now)
+static float local_dynamic_offset(const local_led_gradient_runtime_t *state, int64_t now_us)
 {
     float cycle_seconds = local_dynamic_cycle_seconds(state->effect_speed);
     if (cycle_seconds <= 0.0f || state->n_colors == 0) {
         return state->offset;
     }
 
-    if ((int32_t)(now - state->started_tick) <= 0) {
+    int64_t elapsed_us = now_us - state->started_us;
+    if (elapsed_us <= 0) {
         return state->offset;
     }
 
-    TickType_t elapsed_ticks = now - state->started_tick;
-    float elapsed_seconds = ((float)pdTICKS_TO_MS(elapsed_ticks)) / 1000.0f;
+    float elapsed_seconds = (float)elapsed_us / 1000000.0f;
     return state->offset + (elapsed_seconds / cycle_seconds) * (float)state->n_colors;
+}
+
+static void local_led_frame_timer_cb(void *arg)
+{
+    (void)arg;
+    if (s_local_dynamic_task) {
+        xTaskNotifyGive(s_local_dynamic_task);
+    }
 }
 
 static void local_led_dynamic_task(void *arg)
@@ -2380,7 +2391,10 @@ static void local_led_dynamic_task(void *arg)
     (void)arg;
 
     while (true) {
-        TickType_t now = xTaskGetTickCount();
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        int64_t now_us = esp_timer_get_time();
+        bool any_active = false;
         if (local_led_take_animation_lock()) {
             size_t led_count = local_led_total_pixel_count();
             rgb_t frame[ARGB_LED_COUNT];
@@ -2395,13 +2409,20 @@ static void local_led_dynamic_task(void *arg)
                 }
 
                 if (s_local_fade_runtime[i].active) {
-                    uint32_t elapsed_ms = (uint32_t)pdTICKS_TO_MS(now - s_local_fade_runtime[i].started_tick);
-                    float t = s_local_fade_runtime[i].duration_ms
-                        ? (float)elapsed_ms / (float)s_local_fade_runtime[i].duration_ms
-                        : 1.0f;
+                    int64_t elapsed_us = now_us - s_local_fade_runtime[i].started_us;
+                    if (elapsed_us < 0) {
+                        elapsed_us = 0;
+                    }
+                    float duration_us = (float)s_local_fade_runtime[i].duration_ms * 1000.0f;
+                    float t = duration_us > 0.0f ? ((float)elapsed_us / duration_us) : 1.0f;
                     if (t >= 1.0f) {
                         t = 1.0f;
                         s_local_fade_runtime[i].active = false;
+                    } else {
+                        any_active = true;
+                    }
+                    if (s_local_gradient_runtime[i].active && s_local_gradient_runtime[i].on) {
+                        any_active = true;
                     }
                     for (size_t led = 0; led < slice_count; led++) {
                         size_t pos = slice_start + led;
@@ -2417,12 +2438,13 @@ static void local_led_dynamic_task(void *arg)
                 if (!state.active || !state.on) {
                     continue;
                 }
+                any_active = true;
                 rgb_t pixels[ARGB_ENDPOINT_LED_COUNT];
                 render_gradient_pixels(state.colors,
                                        state.n_colors,
                                        state.style,
                                        state.scale,
-                                       local_dynamic_offset(&state, now),
+                                       local_dynamic_offset(&state, now_us),
                                        true,
                                        state.on,
                                        pixels,
@@ -2437,28 +2459,54 @@ static void local_led_dynamic_task(void *arg)
                     ESP_LOGW(TAG, "local LED animation frame failed: %s", esp_err_to_name(err));
                 }
             }
+            if (!any_active && s_local_frame_timer && s_local_frame_timer_running) {
+                esp_timer_stop(s_local_frame_timer);
+                s_local_frame_timer_running = false;
+            }
             local_led_give_animation_lock();
         }
-        vTaskDelay(pdMS_TO_TICKS(LOCAL_DYNAMIC_FRAME_MS));
     }
 }
 
 static void local_led_ensure_dynamic_task(void)
 {
-    if (s_local_dynamic_task) {
-        return;
+    if (!s_local_dynamic_task) {
+        BaseType_t ok = xTaskCreate(local_led_dynamic_task,
+                                    "local_led_dyn",
+                                    4096,
+                                    NULL,
+                                    3,
+                                    &s_local_dynamic_task);
+        if (ok != pdPASS) {
+            ESP_LOGW(TAG, "failed to start local LED dynamic task");
+            s_local_dynamic_task = NULL;
+            return;
+        }
     }
 
-    BaseType_t ok = xTaskCreate(local_led_dynamic_task,
-                                "local_led_dyn",
-                                4096,
-                                NULL,
-                                1,
-                                &s_local_dynamic_task);
-    if (ok != pdPASS) {
-        ESP_LOGW(TAG, "failed to start local LED dynamic task");
-        s_local_dynamic_task = NULL;
+    if (!s_local_frame_timer) {
+        const esp_timer_create_args_t timer_args = {
+            .callback = local_led_frame_timer_cb,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "led_frame",
+        };
+        if (esp_timer_create(&timer_args, &s_local_frame_timer) != ESP_OK) {
+            ESP_LOGW(TAG, "failed to create local LED frame timer");
+            s_local_frame_timer = NULL;
+            return;
+        }
     }
+
+    if (local_led_take_animation_lock()) {
+        if (!s_local_frame_timer_running) {
+            if (esp_timer_start_periodic(s_local_frame_timer, LOCAL_DYNAMIC_FRAME_US) == ESP_OK) {
+                s_local_frame_timer_running = true;
+            }
+        }
+        local_led_give_animation_lock();
+    }
+    xTaskNotifyGive(s_local_dynamic_task);
 }
 
 static void local_led_stop_dynamic(uint8_t endpoint)
@@ -2490,12 +2538,12 @@ static void local_led_update_dynamic_speed(uint8_t endpoint, uint8_t effect_spee
         return;
     }
 
-    TickType_t now = xTaskGetTickCount();
+    int64_t now_us = esp_timer_get_time();
     if (state->active && state->on) {
-        state->offset = local_dynamic_offset(state, now);
+        state->offset = local_dynamic_offset(state, now_us);
     }
     state->effect_speed = effect_speed;
-    state->started_tick = now;
+    state->started_us = now_us;
     state->active = state->on;
 
     bool active = state->active;
@@ -2530,7 +2578,7 @@ static void local_led_show_gradient_update(uint8_t endpoint,
 
     local_led_gradient_runtime_t *state = &s_local_gradient_runtime[idx];
     uint32_t fade_ms = local_fade_duration_ms(has_fade, fade);
-    TickType_t now = xTaskGetTickCount();
+    int64_t now_us = esp_timer_get_time();
     local_led_gradient_runtime_t snapshot = {
         .active = has_effect_speed && on,
         .on = on,
@@ -2539,7 +2587,7 @@ static void local_led_show_gradient_update(uint8_t endpoint,
         .scale = (float)scale_raw / 8.0f,
         .offset = (float)offset_raw / 8.0f,
         .effect_speed = effect_speed,
-        .started_tick = now + pdMS_TO_TICKS(fade_ms),
+        .started_us = now_us + (int64_t)fade_ms * 1000LL,
     };
     memcpy(snapshot.colors, colors, n_colors * sizeof(colors[0]));
 
@@ -2577,7 +2625,7 @@ static void local_led_show_gradient_update(uint8_t endpoint,
                                       idx,
                                       target_pixels,
                                       slice_count);
-        s_local_fade_runtime[idx].started_tick = now;
+        s_local_fade_runtime[idx].started_us = now_us;
         s_local_fade_runtime[idx].duration_ms = fade_ms;
         s_local_fade_runtime[idx].active = true;
     }
