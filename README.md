@@ -6,7 +6,7 @@ ESP32-C6 firmware that emulates Hue-compatible Zigbee gradient lights and drives
 
 ## Hardware
 
-- [M5Stack Nano C6](https://docs.m5stack.com/en/core/M5NanoC6) or another ESP32-C6 dev board.
+- [M5Stack Nano C6](https://docs.m5stack.com/en/core/M5NanoC6) or another ESP32-C6 / ESP32-H2 dev board (4 MB flash, Zigbee 802.15.4).
 - Philips Hue Bridge 2.0, running 1.77.1977138000. Other might work but are untested, please report your finding.
 
 ## Architecture
@@ -249,6 +249,14 @@ target once:
 cd firmware
 chmod +x in-docker.sh
 ./in-docker.sh idf.py set-target esp32c6
+```
+
+To target an **ESP32-H2** board instead (automatically picking up `firmware/sdkconfig.defaults.esp32h2`):
+
+```bash
+cd firmware
+chmod +x in-docker.sh
+./in-docker.sh idf.py set-target esp32h2
 ```
 
 Configure the build with environment variables, then build. If you do not set `ARGB_BACKEND`, the firmware builds the OpenRGB backend.
