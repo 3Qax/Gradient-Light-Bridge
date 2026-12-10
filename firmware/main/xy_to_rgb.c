@@ -31,6 +31,15 @@ rgb_t xy_to_rgb(float x, float y, uint8_t bri)
     float g_lin = -0.9689f * X + 1.8758f * Y + 0.0415f * Z;
     float b_lin =  0.0557f * X - 0.2040f * Y + 1.0570f * Z;
 
+    // Scale together if any channel would clip at full brightness.
+    float peak = fmaxf(r_lin, fmaxf(g_lin, b_lin));
+    if (peak > Y) {
+        float scale = Y / peak;
+        r_lin *= scale;
+        g_lin *= scale;
+        b_lin *= scale;
+    }
+
     float r = gamma_correct(r_lin);
     float g = gamma_correct(g_lin);
     float b = gamma_correct(b_lin);
