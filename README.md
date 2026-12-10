@@ -1,6 +1,6 @@
 # Gradient Light Bridge
 
-ESP32-C6 firmware that emulates Hue-compatible Zigbee gradient lights and drives OpenRGB or addressable LEDs. Control your RGB accessories as Hue-compatible gradient lights. Up to 5 light endpoints per ESP.
+Firmware for ESP32-C6 and ESP32-H2 that emulates Hue-compatible Zigbee gradient lights and drives OpenRGB or addressable LEDs. Control your RGB accessories as Hue-compatible gradient lights. Up to 5 light endpoints per ESP.
 
 [![Youtube Video](https://github.com/user-attachments/assets/f4e5c648-2368-43c7-ad0e-4dab14bc41f6)](https://www.youtube.com/watch?v=fr-RntL9Mu8)
 
@@ -328,6 +328,14 @@ export PORT=/dev/cu.usbmodemXXXX
 
 ### Flash
 
+Set `ESP_CHIP` to match the firmware build target. Use `esp32c6` for an ESP32-C6
+board or `esp32h2` for an ESP32-H2 board. The flash and recovery commands below
+use this setting.
+
+```bash
+export ESP_CHIP=esp32c6  # Use esp32h2 for an ESP32-H2 build.
+```
+
 Flash from the host with `esptool.py`. This works on both Linux and macOS:
 
 ```bash
@@ -335,7 +343,7 @@ python3 -m pip install esptool
 # or: pipx install esptool
 
 cd firmware/build
-esptool.py -p "$PORT" --chip esp32c6 -b 460800 \
+esptool.py -p "$PORT" --chip "$ESP_CHIP" -b 460800 \
   --before default_reset --after hard_reset \
   write_flash "@flash_args"
 cd ../..
@@ -366,11 +374,11 @@ that still fails:
 
 ```bash
 # erase the whole flash
-esptool.py -p "$PORT" --chip esp32c6 erase_flash
+esptool.py -p "$PORT" --chip "$ESP_CHIP" erase_flash
 
 # and flash the firmware again
 cd firmware/build
-esptool.py -p "$PORT" --chip esp32c6 -b 460800 \
+esptool.py -p "$PORT" --chip "$ESP_CHIP" -b 460800 \
   --before default_reset --after hard_reset \
   write_flash "@flash_args"
 cd ../..
@@ -393,7 +401,7 @@ when pairing gets stuck, or when you intentionally changed identity-related
 settings such as the EUI suffix or endpoint count.
 
 ```bash
-esptool.py --chip esp32c6 -p "$PORT" -b 460800 erase_region 0xf1000 0x4000
+esptool.py --chip "$ESP_CHIP" -p "$PORT" -b 460800 erase_region 0xf1000 0x4000
 ```
 
 ## Install the PC daemon
