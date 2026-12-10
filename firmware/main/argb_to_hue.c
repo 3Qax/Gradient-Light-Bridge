@@ -751,10 +751,7 @@ static bool handle_color_current_read_attrs_raw(const zb_zcl_parsed_hdr_t *hdr,
             ZB_ZCL_PACKET_PUT_DATA8(cmd_ptr, 0x00);
             break;
         default:
-            ZB_ZCL_PACKET_PUT_DATA8(cmd_ptr,
-                                    is_lcx004_discovery_read && offset >= sizeof(FC03_DISCOVERY_READ_ATTRS)
-                                        ? ZCL_STATUS_INSUFFICIENT_SPACE
-                                        : ZB_ZCL_STATUS_UNSUP_ATTRIB);
+            ZB_ZCL_PACKET_PUT_DATA8(cmd_ptr, ZB_ZCL_STATUS_UNSUP_ATTRIB);
             break;
         }
     }
@@ -1073,10 +1070,7 @@ static bool handle_basic_read_attrs_raw(const zb_zcl_parsed_hdr_t *hdr,
             ZB_ZCL_PACKET_PUT_DATA32_VAL(cmd_ptr, s_basic_attr50[idx]);
             break;
         default:
-            ZB_ZCL_PACKET_PUT_DATA8(cmd_ptr,
-                                    is_lcx004_discovery_read && offset >= sizeof(FC03_DISCOVERY_READ_ATTRS)
-                                        ? ZCL_STATUS_INSUFFICIENT_SPACE
-                                        : ZB_ZCL_STATUS_UNSUP_ATTRIB);
+            ZB_ZCL_PACKET_PUT_DATA8(cmd_ptr, ZB_ZCL_STATUS_UNSUP_ATTRIB);
             break;
         }
     }
