@@ -5,19 +5,38 @@ set -euo pipefail
 
 IDFVER="${IDFVER:-v5.3.2}"
 
+if [[ -n "${CONTAINER_ENGINE:-}" ]]; then
+    ENGINE="${CONTAINER_ENGINE}"
+elif command -v docker >/dev/null 2>&1; then
+    ENGINE="docker"
+elif command -v podman >/dev/null 2>&1; then
+    ENGINE="podman"
+else
+    echo "Neither docker nor podman found in PATH" >&2
+    exit 1
+fi
+
 # Ensure the host user can write build artifacts.
 chmod a+w,g+s,o+t "$(dirname "$0")"
 
+VOLUME_SPEC="$PWD:/project"
 DOCKER_ARGS=(
     --rm
-    -v "$PWD:/project"
     -w /project
-    -u "${UID}"
     -e HOME=/tmp
 )
+if [[ "${ENGINE}" == "podman" ]]; then
+    VOLUME_SPEC="$PWD:/project:Z"
+    DOCKER_ARGS+=(-v "${VOLUME_SPEC}" --userns=keep-id)
+else
+    DOCKER_ARGS+=(-v "${VOLUME_SPEC}" -u "${UID}")
+fi
 
 if [[ -n "${PORT:-}" ]]; then
     DOCKER_ARGS+=(--device "$PORT")
+    if [[ "${ENGINE}" == "podman" ]]; then
+        DOCKER_ARGS+=(--group-add keep-groups --security-opt label=disable)
+    fi
 fi
 
 if [[ -n "${ARGB_EUI_SUFFIX:-}" ]]; then
@@ -113,4 +132,4 @@ if [[ -t 0 ]]; then
     DOCKER_ARGS+=(-it)
 fi
 
-exec docker run "${DOCKER_ARGS[@]}" "docker.io/espressif/idf:${IDFVER}" "${CMD[@]}"
+exec "${ENGINE}" run "${DOCKER_ARGS[@]}" "docker.io/espressif/idf:${IDFVER}" "${CMD[@]}"

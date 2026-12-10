@@ -238,9 +238,9 @@ Suggested tuning flow:
 
 ## Build the firmware
 
-I recommend building with the official ESP-IDF Docker image (`docker.io/espressif/idf:v5.3.2`) through `firmware/in-docker.sh`. You need
-Docker, but you do not need to install ESP-IDF on your machine, which in my
-experience is much less problematic.
+Build with the official ESP-IDF container image (`docker.io/espressif/idf:v5.3.2`)
+through `firmware/in-docker.sh`. The script uses Docker when available and falls
+back to Podman. Set `CONTAINER_ENGINE=podman` to use Podman when both are installed.
 
 Start from the repository root, then enter the firmware directory and set the
 target once:
@@ -334,6 +334,16 @@ cd ../..
 ```
 
 The command runs `esptool.py` from `firmware/build` so the paths inside `flash_args` resolve correctly.
+
+On Linux, you can also flash through Podman using the `PORT` exported above.
+This requires a local Podman installation with the `crun` runtime and host user
+access to the serial port.
+
+```bash
+cd firmware
+CONTAINER_ENGINE=podman ./in-docker.sh idf.py -p "$PORT" flash
+cd ..
+```
 
 ### Watch logs
 
