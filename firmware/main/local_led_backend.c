@@ -5,8 +5,10 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "driver/rmt_tx.h"
+#include "driver/gpio.h"
+#include "driver/spi_master.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -74,9 +76,17 @@
 #define ARGB_COLOR_GAMMA_B 1.0
 #endif
 
-#ifndef ARGB_LED_RESOLUTION_HZ
-#define ARGB_LED_RESOLUTION_HZ 10000000
-#endif
+/* Hardware SPI2 + GDMA driver at 3.2 MHz (exact 80 MHz / 25 on ESP32-C6,
+ * 32 MHz / 10 on ESP32-H2). Each LED bit is 4 SPI bits (1.25 us total):
+ *   WS2812 0-bit = 0b1000 (312.5 ns H, 937.5 ns L)
+ *   WS2812 1-bit = 0b1110 (937.5 ns H, 312.5 ns L)
+ * Streams the entire frame via GDMA with zero CPU interrupts so Zigbee/802.15.4
+ * activity can never cause mid-frame underruns or LED glitches. */
+#define ARGB_SPI_CLOCK_HZ     3200000
+#define ARGB_SPI_PRE_ZEROS    4
+#define ARGB_SPI_RESET_ZEROS  48 /* 48 bytes * 8 / 3.2 MHz = 120 us LOW (>80 us reset) */
+#define ARGB_LED_DATA_BYTES   (ARGB_LED_COUNT * 3)
+#define ARGB_SPI_TX_BYTES     (ARGB_SPI_PRE_ZEROS + (ARGB_LED_DATA_BYTES * 4) + ARGB_SPI_RESET_ZEROS)
 
 #if ARGB_LED_GPIO < 0
 #error ARGB_BACKEND_LOCAL_LED requires ARGB_LED_GPIO
@@ -88,35 +98,16 @@
 
 static const char *TAG = "ARGB_LOCAL_LED";
 
-static rmt_channel_handle_t s_led_channel;
-static rmt_encoder_handle_t s_led_encoder;
+static spi_device_handle_t s_spi_dev;
+static uint8_t *s_spi_tx_buf;
 static SemaphoreHandle_t s_led_lock;
 static bool s_ready;
-static uint8_t s_led_bytes[ARGB_LED_COUNT * 3];
+static bool s_has_flushed;
+static uint8_t s_led_bytes[ARGB_LED_DATA_BYTES];
+static uint8_t s_last_flushed_bytes[ARGB_LED_DATA_BYTES];
 
-#define RMT_TICKS_FROM_NS(ns) ((uint32_t)(((uint64_t)ARGB_LED_RESOLUTION_HZ * (ns)) / 1000000000ULL))
-#define RMT_TICKS_FROM_US(us) ((uint32_t)(((uint64_t)ARGB_LED_RESOLUTION_HZ * (us)) / 1000000ULL))
-
-static const rmt_symbol_word_t WS2812_ZERO = {
-    .level0 = 1,
-    .duration0 = RMT_TICKS_FROM_NS(300),
-    .level1 = 0,
-    .duration1 = RMT_TICKS_FROM_NS(900),
-};
-
-static const rmt_symbol_word_t WS2812_ONE = {
-    .level0 = 1,
-    .duration0 = RMT_TICKS_FROM_NS(900),
-    .level1 = 0,
-    .duration1 = RMT_TICKS_FROM_NS(300),
-};
-
-static const rmt_symbol_word_t WS2812_RESET = {
-    .level0 = 0,
-    .duration0 = RMT_TICKS_FROM_US(25),
-    .level1 = 0,
-    .duration1 = RMT_TICKS_FROM_US(25),
-};
+#define LED_NIBBLE_ZERO 0x8U /* 0b1000: 312.5ns H, 937.5ns L */
+#define LED_NIBBLE_ONE  0xEU /* 0b1110: 937.5ns H, 312.5ns L */
 
 static const char *color_order_name(void)
 {
@@ -218,49 +209,29 @@ static void encode_color(size_t led, rgb_t color)
 #endif
 }
 
-static size_t ws2812_encoder_callback(const void *data,
-                                      size_t data_size,
-                                      size_t symbols_written,
-                                      size_t symbols_free,
-                                      rmt_symbol_word_t *symbols,
-                                      bool *done,
-                                      void *arg)
-{
-    (void)arg;
-
-    if (symbols_free < 8) {
-        return 0;
-    }
-
-    size_t data_pos = symbols_written / 8;
-    const uint8_t *bytes = data;
-    if (data_pos < data_size) {
-        size_t symbol_pos = 0;
-        for (uint8_t bitmask = 0x80; bitmask != 0; bitmask >>= 1) {
-            symbols[symbol_pos++] = (bytes[data_pos] & bitmask) ? WS2812_ONE : WS2812_ZERO;
-        }
-        return symbol_pos;
-    }
-
-    symbols[0] = WS2812_RESET;
-    *done = true;
-    return 1;
-}
-
 static esp_err_t flush_pixels(void)
 {
-    rmt_transmit_config_t tx_config = {
-        .loop_count = 0,
-    };
+    uint8_t *dst = s_spi_tx_buf + ARGB_SPI_PRE_ZEROS;
+    for (size_t i = 0; i < sizeof(s_led_bytes); i++) {
+        uint8_t b = s_led_bytes[i];
+        dst[0] = (uint8_t)((((b & 0x80U) ? LED_NIBBLE_ONE : LED_NIBBLE_ZERO) << 4) |
+                           ((b & 0x40U) ? LED_NIBBLE_ONE : LED_NIBBLE_ZERO));
+        dst[1] = (uint8_t)((((b & 0x20U) ? LED_NIBBLE_ONE : LED_NIBBLE_ZERO) << 4) |
+                           ((b & 0x10U) ? LED_NIBBLE_ONE : LED_NIBBLE_ZERO));
+        dst[2] = (uint8_t)((((b & 0x08U) ? LED_NIBBLE_ONE : LED_NIBBLE_ZERO) << 4) |
+                           ((b & 0x04U) ? LED_NIBBLE_ONE : LED_NIBBLE_ZERO));
+        dst[3] = (uint8_t)((((b & 0x02U) ? LED_NIBBLE_ONE : LED_NIBBLE_ZERO) << 4) |
+                           ((b & 0x01U) ? LED_NIBBLE_ONE : LED_NIBBLE_ZERO));
+        dst += 4;
+    }
 
-    ESP_RETURN_ON_ERROR(rmt_transmit(s_led_channel,
-                                     s_led_encoder,
-                                     s_led_bytes,
-                                     sizeof(s_led_bytes),
-                                     &tx_config),
-                        TAG,
-                        "RMT transmit failed");
-    ESP_RETURN_ON_ERROR(rmt_tx_wait_all_done(s_led_channel, 20), TAG, "RMT transmit timeout");
+    spi_transaction_t trans = {
+        .length = ARGB_SPI_TX_BYTES * 8,
+        .tx_buffer = s_spi_tx_buf,
+    };
+    ESP_RETURN_ON_ERROR(spi_device_transmit(s_spi_dev, &trans), TAG, "SPI DMA transmit failed");
+    memcpy(s_last_flushed_bytes, s_led_bytes, sizeof(s_led_bytes));
+    s_has_flushed = true;
     return ESP_OK;
 }
 
@@ -271,7 +242,7 @@ esp_err_t local_led_backend_init(void)
     }
 
     ESP_LOGI(TAG,
-             "Initializing local LED backend: gpio=%d pixels=%d order=%s",
+             "Initializing local LED backend (SPI2+GDMA): gpio=%d pixels=%d order=%s",
              ARGB_LED_GPIO,
              ARGB_LED_COUNT,
              color_order_name());
@@ -297,27 +268,35 @@ esp_err_t local_led_backend_init(void)
     s_led_lock = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(s_led_lock, ESP_ERR_NO_MEM, TAG, "create LED mutex failed");
 
-    rmt_tx_channel_config_t tx_config = {
-        .clk_src = RMT_CLK_SRC_DEFAULT,
-        .gpio_num = ARGB_LED_GPIO,
-        .mem_block_symbols = 64,
-        .resolution_hz = ARGB_LED_RESOLUTION_HZ,
-        .trans_queue_depth = 2,
-    };
-    ESP_RETURN_ON_ERROR(rmt_new_tx_channel(&tx_config, &s_led_channel),
-                        TAG,
-                        "create RMT TX channel failed");
+    s_spi_tx_buf = heap_caps_calloc(1, ARGB_SPI_TX_BYTES, MALLOC_CAP_DMA);
+    ESP_RETURN_ON_FALSE(s_spi_tx_buf, ESP_ERR_NO_MEM, TAG, "allocate SPI DMA buffer failed");
 
-    const rmt_simple_encoder_config_t encoder_config = {
-        .callback = ws2812_encoder_callback,
-        .min_chunk_size = 8,
+    spi_bus_config_t bus_cfg = {
+        .mosi_io_num = ARGB_LED_GPIO,
+        .miso_io_num = -1,
+        .sclk_io_num = -1,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .max_transfer_sz = ARGB_SPI_TX_BYTES,
     };
-    ESP_RETURN_ON_ERROR(rmt_new_simple_encoder(&encoder_config, &s_led_encoder),
+    ESP_RETURN_ON_ERROR(spi_bus_initialize(SPI2_HOST, &bus_cfg, SPI_DMA_CH_AUTO),
                         TAG,
-                        "create RMT encoder failed");
-    ESP_RETURN_ON_ERROR(rmt_enable(s_led_channel), TAG, "enable RMT TX channel failed");
+                        "SPI2 bus init failed");
+
+    spi_device_interface_config_t dev_cfg = {
+        .clock_speed_hz = ARGB_SPI_CLOCK_HZ,
+        .mode = 0,
+        .spics_io_num = -1,
+        .queue_size = 1,
+    };
+    ESP_RETURN_ON_ERROR(spi_bus_add_device(SPI2_HOST, &dev_cfg, &s_spi_dev),
+                        TAG,
+                        "SPI2 add device failed");
+
+    (void)gpio_set_drive_capability(ARGB_LED_GPIO, GPIO_DRIVE_CAP_3);
 
     s_ready = true;
+    s_has_flushed = false;
     memset(s_led_bytes, 0, sizeof(s_led_bytes));
     return flush_pixels();
 }
@@ -353,7 +332,10 @@ esp_err_t local_led_backend_show_pixels(const rgb_t *pixels, size_t count)
     for (size_t i = 0; i < ARGB_LED_COUNT; i++) {
         encode_color(i, i < count ? pixels[i] : off);
     }
-    esp_err_t err = flush_pixels();
+    esp_err_t err = ESP_OK;
+    if (!s_has_flushed || memcmp(s_led_bytes, s_last_flushed_bytes, sizeof(s_led_bytes)) != 0) {
+        err = flush_pixels();
+    }
     xSemaphoreGive(s_led_lock);
     return err;
 }

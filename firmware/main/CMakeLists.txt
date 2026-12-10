@@ -221,7 +221,7 @@ argb_get_config_value(ARGB_COLOR_GAMMA_G "1.0" ARGB_COLOR_GAMMA_G_VALUE)
 argb_get_config_value(ARGB_COLOR_GAMMA_B "1.0" ARGB_COLOR_GAMMA_B_VALUE)
 
 set(ARG_MAIN_SRCS argb_to_hue.c xy_to_rgb.c zcl_utility.c)
-set(ARG_MAIN_PRIV_REQUIRES nvs_flash esp_driver_uart ieee802154)
+set(ARG_MAIN_PRIV_REQUIRES nvs_flash esp_driver_uart ieee802154 esp_timer)
 
 if(ARGB_BACKEND_ID EQUAL 2)
     if(ARGB_LED_GPIO_VALUE LESS 0)
@@ -235,7 +235,7 @@ if(ARGB_BACKEND_ID EQUAL 2)
         message(FATAL_ERROR "ARGB_BACKEND_LOCAL_LED with ARGB_ENDPOINT_COUNT=${ARGB_ENDPOINT_COUNT_VALUE} and ARGB_ENDPOINT_LED_COUNT=${ARGB_ENDPOINT_LED_COUNT_VALUE} requires ARGB_LED_COUNT >= ${ARGB_REQUIRED_LED_COUNT}")
     endif()
     list(APPEND ARG_MAIN_SRCS local_led_backend.c)
-    list(APPEND ARG_MAIN_PRIV_REQUIRES esp_driver_rmt)
+    list(APPEND ARG_MAIN_PRIV_REQUIRES esp_driver_spi esp_driver_gpio)
 endif()
 
 idf_component_register(

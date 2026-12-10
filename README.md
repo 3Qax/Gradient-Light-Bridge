@@ -28,7 +28,7 @@ Gradient Light Bridge has two output backends: the [**OpenRGB backend**](#openrg
                        │
          ┌─────────────┴──────────────┐
          │                           │
-         │ USB-CDC JSON lines        │ GPIO/RMT data signal
+         │ USB-CDC JSON lines        │ GPIO / SPI2+GDMA data signal
          ▼                           ▼
    PC daemon                    5 V ARGB fans/strips
          │
@@ -114,7 +114,8 @@ renders the same light state to two OpenRGB pixel slices.
 `ARGB_BACKEND=ARGB_BACKEND_LOCAL_LED`
 
 In this mode the ESP32-C6 behaves as the Zigbee device and directly drives a
-5 V 3-pin addressable LED data line using the ESP RMT peripheral.
+5 V 3-pin addressable LED data line using the ESP `SPI2` + GDMA peripheral
+(eliminating RMT interrupt underruns during Zigbee radio activity).
 
 ```text
 Hue app -> Hue Bridge -> Zigbee -> ESP32-C6 -> GPIO data pin -> addressable LEDs
