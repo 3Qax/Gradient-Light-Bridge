@@ -751,7 +751,10 @@ static bool handle_color_current_read_attrs_raw(const zb_zcl_parsed_hdr_t *hdr,
             ZB_ZCL_PACKET_PUT_DATA8(cmd_ptr, 0x00);
             break;
         default:
-            ZB_ZCL_PACKET_PUT_DATA8(cmd_ptr, ZB_ZCL_STATUS_UNSUP_ATTRIB);
+            ZB_ZCL_PACKET_PUT_DATA8(cmd_ptr,
+                                    is_lcx004_discovery_read && offset >= sizeof(FC03_DISCOVERY_READ_ATTRS)
+                                        ? ZCL_STATUS_INSUFFICIENT_SPACE
+                                        : ZB_ZCL_STATUS_UNSUP_ATTRIB);
             break;
         }
     }
@@ -1070,7 +1073,10 @@ static bool handle_basic_read_attrs_raw(const zb_zcl_parsed_hdr_t *hdr,
             ZB_ZCL_PACKET_PUT_DATA32_VAL(cmd_ptr, s_basic_attr50[idx]);
             break;
         default:
-            ZB_ZCL_PACKET_PUT_DATA8(cmd_ptr, ZB_ZCL_STATUS_UNSUP_ATTRIB);
+            ZB_ZCL_PACKET_PUT_DATA8(cmd_ptr,
+                                    is_lcx004_discovery_read && offset >= sizeof(FC03_DISCOVERY_READ_ATTRS)
+                                        ? ZCL_STATUS_INSUFFICIENT_SPACE
+                                        : ZB_ZCL_STATUS_UNSUP_ATTRIB);
             break;
         }
     }
@@ -1529,17 +1535,21 @@ static bool handle_fc03_read_attrs_raw(const zb_zcl_parsed_hdr_t *hdr,
         case 0x0034:
         case 0x0037:
         case 0x0038:
+        case 0x003a:
             has_fc03_attr = true;
             break;
         default:
-            return false;
+            /* Accept unknown trailing/future FC03 attributes and answer them
+             * with UNSUP_ATTRIB (or INSUFFICIENT_SPACE on the large classifier read)
+             * instead of dropping the whole FC03 read response. */
+            break;
         }
     }
     if (!has_fc03_attr) {
         return false;
     }
     bool is_lcx004_discovery_read =
-        payload_len == sizeof(FC03_DISCOVERY_READ_ATTRS) &&
+        payload_len >= sizeof(FC03_DISCOVERY_READ_ATTRS) &&
         memcmp(payload, FC03_DISCOVERY_READ_ATTRS, sizeof(FC03_DISCOVERY_READ_ATTRS)) == 0;
 
     zb_bufid_t out = zb_buf_get_out();
@@ -1628,7 +1638,10 @@ static bool handle_fc03_read_attrs_raw(const zb_zcl_parsed_hdr_t *hdr,
             ZB_ZCL_PACKET_PUT_DATA16_VAL(cmd_ptr, s_fc03_attr38[idx]);
             break;
         default:
-            ZB_ZCL_PACKET_PUT_DATA8(cmd_ptr, ZB_ZCL_STATUS_UNSUP_ATTRIB);
+            ZB_ZCL_PACKET_PUT_DATA8(cmd_ptr,
+                                    is_lcx004_discovery_read && offset >= sizeof(FC03_DISCOVERY_READ_ATTRS)
+                                        ? ZCL_STATUS_INSUFFICIENT_SPACE
+                                        : ZB_ZCL_STATUS_UNSUP_ATTRIB);
             break;
         }
     }
@@ -5235,7 +5248,7 @@ static void add_color_dimmable_light_endpoint(esp_zb_ep_list_t *ep_list, uint8_t
     light_cfg.color_cfg.current_x = 0x9F8F;
     light_cfg.color_cfg.current_y = 0x5C06;
     light_cfg.color_cfg.color_mode = 0x01;
-    light_cfg.color_cfg.enhanced_color_mode = 0x00;
+    light_cfg.color_cfg.enhanced_color_mode = 0x01;
     light_cfg.color_cfg.color_capabilities = 0x001F;
 
     /* Extended color light (0x010D) is what gradient-capable lights use. */
@@ -5352,6 +5365,7 @@ static void add_color_dimmable_light_endpoint(esp_zb_ep_list_t *ep_list, uint8_t
     /* Add the extended Color Control attributes that the default color dimmable
      * light config does not include. ColorCapabilities was already set via
      * light_cfg.color_cfg.color_capabilities above. */
+    static uint8_t current_hue = 0x00;
     static uint16_t enhanced_current_hue = 0x0D10;
     static uint8_t color_loop_active = 0;
     static uint8_t current_saturation = 0xFE;
@@ -5367,6 +5381,11 @@ static void add_color_dimmable_light_endpoint(esp_zb_ep_list_t *ep_list, uint8_t
 
     esp_zb_attribute_list_t *color_attr_list = esp_zb_cluster_list_get_cluster(
         cluster_list, ESP_ZB_ZCL_CLUSTER_ID_COLOR_CONTROL, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+    esp_zb_custom_cluster_add_custom_attr(color_attr_list,
+                                          ESP_ZB_ZCL_ATTR_COLOR_CONTROL_CURRENT_HUE_ID,
+                                          ESP_ZB_ZCL_ATTR_TYPE_U8,
+                                          ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY,
+                                          &current_hue);
     esp_zb_custom_cluster_add_custom_attr(color_attr_list,
                                           ESP_ZB_ZCL_ATTR_COLOR_CONTROL_ENHANCED_CURRENT_HUE_ID,
                                           ESP_ZB_ZCL_ATTR_TYPE_U16,
