@@ -20,6 +20,7 @@
 
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
@@ -1765,6 +1766,22 @@ static esp_err_t local_led_start_solid_transition(uint8_t endpoint,
                                                   rgb_t color,
                                                   bool has_fade,
                                                   uint16_t fade);
+static void local_led_update_power_brightness(uint8_t endpoint,
+                                              bool on,
+                                              uint8_t bri,
+                                              bool has_fade,
+                                              uint16_t fade);
+static void local_led_apply_effect_update(uint8_t endpoint,
+                                          uint8_t effect_id,
+                                          bool has_effect_speed,
+                                          uint8_t effect_speed,
+                                          bool has_color_param,
+                                          float param_x,
+                                          float param_y,
+                                          bool on,
+                                          uint8_t bri,
+                                          bool has_fade,
+                                          uint16_t fade);
 #endif
 
 static void sync_fc03_state_prefix(uint8_t idx)
@@ -1898,16 +1915,30 @@ static void emit_state_json_internal_ex(uint8_t endpoint,
            (unsigned)rgb.g,
            (unsigned)rgb.b);
 #else
-    local_led_stop_dynamic(endpoint);
-    esp_err_t err = local_led_start_solid_transition(endpoint, rgb, has_fade, fade);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "local LED solid update failed: %s", esp_err_to_name(err));
+    bool power_or_bri_only =
+        (has_zcl_attr &&
+         (zcl_cluster == ESP_ZB_ZCL_CLUSTER_ID_ON_OFF ||
+          zcl_cluster == ESP_ZB_ZCL_CLUSTER_ID_LEVEL_CONTROL)) ||
+        (has_fc03_flags &&
+         !(fc03_flags & (FC03_FLAG_COLOR_XY |
+                         FC03_FLAG_COLOR_MIREK |
+                         FC03_FLAG_GRADIENT_COLORS |
+                         FC03_FLAG_EFFECT_TYPE)));
+
+    if (power_or_bri_only) {
+        local_led_update_power_brightness(endpoint,
+                                          st->on,
+                                          remembered_brightness(st),
+                                          has_fade,
+                                          fade);
+    } else {
+        local_led_stop_dynamic(endpoint);
+        esp_err_t err = local_led_start_solid_transition(endpoint, rgb, has_fade, fade);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "local LED solid update failed: %s", esp_err_to_name(err));
+        }
     }
     (void)source;
-    (void)has_fc03_flags;
-    (void)fc03_flags;
-    (void)has_zcl_attr;
-    (void)zcl_cluster;
     (void)zcl_attr;
 #endif
 }
@@ -2140,38 +2171,76 @@ static void render_gradient_pixels(const gradient_color_t *colors,
     }
 }
 
-#define LOCAL_DYNAMIC_FRAME_MS          33
+#define LOCAL_DYNAMIC_FRAME_US          6250ULL /* 160 Hz locked refresh via esp_timer */
 #define LOCAL_DYNAMIC_MIN_CYCLE_SECONDS 1.5f
 #define LOCAL_DYNAMIC_MAX_CYCLE_SECONDS 90.0f
 #define LOCAL_FADE_UNIT_MS             100U
 #define LOCAL_FADE_MAX_MS              10000U
 
+typedef enum {
+    LOCAL_RENDER_SOLID = 0,
+    LOCAL_RENDER_GRADIENT,
+    LOCAL_RENDER_EFFECT,
+} local_render_mode_t;
+
+/* Observed FC03 effect type IDs (captured from Bridge 1.78 CLIP v2 effects_v2). */
+typedef enum {
+    FC03_EFFECT_NONE       = 0x00,
+    FC03_EFFECT_CANDLE     = 0x01,
+    FC03_EFFECT_FIRE       = 0x02,
+    FC03_EFFECT_PRISM      = 0x03,
+    FC03_EFFECT_SPARKLE    = 0x0A,
+    FC03_EFFECT_OPAL       = 0x0B,
+    FC03_EFFECT_GLISTEN    = 0x0C,
+    FC03_EFFECT_UNDERWATER = 0x0E,
+    FC03_EFFECT_COSMOS     = 0x0F,
+    FC03_EFFECT_SUNBEAM    = 0x10,
+    FC03_EFFECT_ENCHANT    = 0x11,
+} fc03_effect_id_t;
+
 typedef struct {
     bool active;
     bool on;
+    uint8_t bri;
     uint8_t n_colors;
     gradient_color_t colors[FC03_MAX_COLORS];
     uint8_t style;
     float scale;
     float offset;
     uint8_t effect_speed;
-    TickType_t started_tick;
+    int64_t started_us;
 } local_led_gradient_runtime_t;
+
+typedef struct {
+    bool active;
+    bool on;
+    uint8_t effect_id;
+    uint8_t effect_speed;
+    uint8_t bri;
+    bool has_color_param;
+    float param_x;
+    float param_y;
+    int64_t started_us;
+} local_led_effect_runtime_t;
 
 typedef struct {
     bool active;
     rgb_t start[ARGB_LED_COUNT];
     rgb_t target[ARGB_LED_COUNT];
-    TickType_t started_tick;
+    int64_t started_us;
     uint32_t duration_ms;
 } local_led_fade_runtime_t;
 
+static local_render_mode_t s_local_render_mode[ARGB_ENDPOINT_COUNT];
 static local_led_gradient_runtime_t s_local_gradient_runtime[ARGB_ENDPOINT_COUNT];
+static local_led_effect_runtime_t s_local_effect_runtime[ARGB_ENDPOINT_COUNT];
 static local_led_fade_runtime_t s_local_fade_runtime[ARGB_ENDPOINT_COUNT];
 static rgb_t s_local_current_pixels[ARGB_LED_COUNT];
 static bool s_local_current_pixels_valid;
 static SemaphoreHandle_t s_local_animation_lock;
 static TaskHandle_t s_local_dynamic_task;
+static esp_timer_handle_t s_local_frame_timer;
+static bool s_local_frame_timer_running;
 
 static void local_led_ensure_dynamic_task(void);
 
@@ -2331,7 +2400,7 @@ static esp_err_t local_led_start_pixel_transition(uint8_t endpoint,
 
     local_led_current_pixels_locked(s_local_fade_runtime[idx].start, led_count);
     memcpy(s_local_fade_runtime[idx].target, target_pixels, led_count * sizeof(target_pixels[0]));
-    s_local_fade_runtime[idx].started_tick = xTaskGetTickCount();
+    s_local_fade_runtime[idx].started_us = esp_timer_get_time();
     s_local_fade_runtime[idx].duration_ms = duration_ms;
     s_local_fade_runtime[idx].active = true;
     local_led_give_animation_lock();
@@ -2366,20 +2435,424 @@ static float local_dynamic_cycle_seconds(uint8_t effect_speed)
             remaining_ratio);
 }
 
-static float local_dynamic_offset(const local_led_gradient_runtime_t *state, TickType_t now)
+static float local_dynamic_offset(const local_led_gradient_runtime_t *state, int64_t now_us)
 {
     float cycle_seconds = local_dynamic_cycle_seconds(state->effect_speed);
     if (cycle_seconds <= 0.0f || state->n_colors == 0) {
         return state->offset;
     }
 
-    if ((int32_t)(now - state->started_tick) <= 0) {
+    int64_t elapsed_us = now_us - state->started_us;
+    if (elapsed_us <= 0) {
         return state->offset;
     }
 
-    TickType_t elapsed_ticks = now - state->started_tick;
-    float elapsed_seconds = ((float)pdTICKS_TO_MS(elapsed_ticks)) / 1000.0f;
+    float elapsed_seconds = (float)elapsed_us / 1000000.0f;
     return state->offset + (elapsed_seconds / cycle_seconds) * (float)state->n_colors;
+}
+
+static void local_led_frame_timer_cb(void *arg)
+{
+    (void)arg;
+    if (s_local_dynamic_task) {
+        xTaskNotifyGive(s_local_dynamic_task);
+    }
+}
+
+static uint8_t s_lin_to_srgb_u8[257];
+static bool s_lin_to_srgb_ready;
+
+static void ensure_lin_to_srgb_lut(void)
+{
+    if (s_lin_to_srgb_ready) {
+        return;
+    }
+    for (int i = 0; i <= 256; i++) {
+        float c = (float)i / 256.0f;
+        float s = (c <= 0.0031308f) ? (12.92f * c) : (1.055f * powf(c, 1.0f / 2.4f) - 0.055f);
+        if (s < 0.0f) s = 0.0f;
+        if (s > 1.0f) s = 1.0f;
+        s_lin_to_srgb_u8[i] = (uint8_t)(s * 255.0f + 0.5f);
+    }
+    s_lin_to_srgb_ready = true;
+}
+
+static inline uint8_t lin_to_srgb_fast(float c)
+{
+    if (c <= 0.0f) {
+        return 0;
+    }
+    if (c >= 1.0f) {
+        return 255;
+    }
+    float scaled = c * 256.0f;
+    int idx = (int)scaled;
+    float frac = scaled - (float)idx;
+    float a = (float)s_lin_to_srgb_u8[idx];
+    float b = (float)s_lin_to_srgb_u8[idx + 1];
+    return (uint8_t)(a + (b - a) * frac + 0.5f);
+}
+
+static inline rgb_t linear_rgb_to_output(float r_lin, float g_lin, float b_lin, float bri_scale)
+{
+    rgb_t out = {
+        .r = lin_to_srgb_fast(r_lin * bri_scale),
+        .g = lin_to_srgb_fast(g_lin * bri_scale),
+        .b = lin_to_srgb_fast(b_lin * bri_scale),
+    };
+    return out;
+}
+
+static void hsv_to_linear_rgb(float h_deg, float s, float v,
+                              float *r_out, float *g_out, float *b_out)
+{
+    h_deg = fmodf(h_deg, 360.0f);
+    if (h_deg < 0.0f) {
+        h_deg += 360.0f;
+    }
+    s = clamp_unit_float(s);
+    v = clamp_unit_float(v);
+
+    float c = v * s;
+    float x = c * (1.0f - fabsf(fmodf(h_deg / 60.0f, 2.0f) - 1.0f));
+    float m = v - c;
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    if (h_deg < 60.0f) {
+        r = c; g = x; b = 0.0f;
+    } else if (h_deg < 120.0f) {
+        r = x; g = c; b = 0.0f;
+    } else if (h_deg < 180.0f) {
+        r = 0.0f; g = c; b = x;
+    } else if (h_deg < 240.0f) {
+        r = 0.0f; g = x; b = c;
+    } else if (h_deg < 300.0f) {
+        r = x; g = 0.0f; b = c;
+    } else {
+        r = c; g = 0.0f; b = x;
+    }
+    *r_out = r + m;
+    *g_out = g + m;
+    *b_out = b + m;
+}
+
+static void xy_to_linear_hsv(float x, float y,
+                             float *r_out, float *g_out, float *b_out,
+                             float *hue_out, float *sat_out)
+{
+    if (y <= 0.001f || x < 0.0f || x > 1.0f || y > 1.0f) {
+        *r_out = 1.0f; *g_out = 1.0f; *b_out = 1.0f;
+        *hue_out = 0.0f; *sat_out = 0.0f;
+        return;
+    }
+    float z = 1.0f - x - y;
+    float X = x / y;
+    float Y = 1.0f;
+    float Z = z / y;
+
+    float r =  3.2406f * X - 1.5372f * Y - 0.4986f * Z;
+    float g = -0.9689f * X + 1.8758f * Y + 0.0415f * Z;
+    float b =  0.0557f * X - 0.2040f * Y + 1.0570f * Z;
+    if (r < 0.0f) r = 0.0f;
+    if (g < 0.0f) g = 0.0f;
+    if (b < 0.0f) b = 0.0f;
+
+    float max_c = fmaxf(r, fmaxf(g, b));
+    if (max_c > 0.0f) {
+        r /= max_c;
+        g /= max_c;
+        b /= max_c;
+    } else {
+        r = g = b = 1.0f;
+    }
+    float min_c = fminf(r, fminf(g, b));
+    float delta = 1.0f - min_c;
+    float hue = 0.0f;
+    if (delta > 1e-4f) {
+        if (r >= g && r >= b) {
+            hue = 60.0f * fmodf((g - b) / delta, 6.0f);
+        } else if (g >= r && g >= b) {
+            hue = 60.0f * (((b - r) / delta) + 2.0f);
+        } else {
+            hue = 60.0f * (((r - g) / delta) + 4.0f);
+        }
+        if (hue < 0.0f) {
+            hue += 360.0f;
+        }
+    }
+    *r_out = r;
+    *g_out = g;
+    *b_out = b;
+    *hue_out = hue;
+    *sat_out = clamp_unit_float(delta);
+}
+
+static void sample_linear_palette(const float (*stops)[3],
+                                  size_t n_stops,
+                                  float pos,
+                                  float *r_out,
+                                  float *g_out,
+                                  float *b_out)
+{
+    pos = fmodf(pos, (float)n_stops);
+    if (pos < 0.0f) {
+        pos += (float)n_stops;
+    }
+    size_t idx = (size_t)pos % n_stops;
+    size_t next = (idx + 1) % n_stops;
+    float frac = pos - floorf(pos);
+    *r_out = stops[idx][0] + (stops[next][0] - stops[idx][0]) * frac;
+    *g_out = stops[idx][1] + (stops[next][1] - stops[idx][1]) * frac;
+    *b_out = stops[idx][2] + (stops[next][2] - stops[idx][2]) * frac;
+}
+
+static void render_effect_pixels(const local_led_effect_runtime_t *eff,
+                                 int64_t now_us,
+                                 rgb_t *pixels,
+                                 size_t led_count)
+{
+    rgb_t off = {0, 0, 0};
+    if (!pixels || led_count == 0) {
+        return;
+    }
+    if (!eff || !eff->active || !eff->on || eff->bri == 0) {
+        for (size_t i = 0; i < led_count; i++) {
+            pixels[i] = off;
+        }
+        return;
+    }
+
+    int64_t elapsed_us = now_us - eff->started_us;
+    if (elapsed_us < 0) {
+        elapsed_us = 0;
+    }
+    float t_sec = (float)elapsed_us / 1000000.0f;
+    float speed_norm = (float)eff->effect_speed / 254.0f;
+    /* Smooth speed multiplier: speed=0 -> 0.30x, speed=128 -> 1.0x, speed=254 -> 2.4x */
+    float rate = 0.30f + 1.40f * speed_norm + 0.70f * speed_norm * speed_norm;
+
+    ensure_lin_to_srgb_lut();
+    float bri_scale = powf((float)eff->bri / 254.0f, 1.8f);
+
+    float pr = 1.0f, pg = 1.0f, pb = 1.0f, p_hue = 0.0f, p_sat = 1.0f;
+    if (eff->has_color_param) {
+        xy_to_linear_hsv(eff->param_x, eff->param_y, &pr, &pg, &pb, &p_hue, &p_sat);
+    }
+
+    for (size_t i = 0; i < led_count; i++) {
+        float fi = (float)i / (float)led_count;
+        float r = 0.0f, g = 0.0f, b = 0.0f;
+
+        switch (eff->effect_id) {
+        case FC03_EFFECT_CANDLE: {
+            /* Organic flickering candle flame; 100% honors custom xy/mirek color when set. */
+            float base_h = eff->has_color_param ? p_hue : 28.0f;
+            float base_s = eff->has_color_param ? p_sat : 0.88f;
+            float w = 0.48f * sinf(t_sec * rate * 4.3f + (float)i * 1.73f) +
+                      0.32f * sinf(t_sec * rate * 9.1f + (float)i * 3.11f) +
+                      0.20f * sinf(t_sec * rate * 16.3f + (float)i * 0.89f);
+            float v = clamp_unit_float(0.62f + 0.36f * w);
+            float h = base_h + 7.0f * w;
+            float s = clamp_unit_float(base_s + (base_s > 0.05f ? 0.08f * (1.0f - v) : 0.0f));
+            hsv_to_linear_rgb(h, s, v, &r, &g, &b);
+            break;
+        }
+        case FC03_EFFECT_FIRE: {
+            /* Turbulent hearth fire; rotates entire ember->flame->tip ramp to custom color when set. */
+            float base_h = eff->has_color_param ? p_hue : 16.0f;
+            float base_s = eff->has_color_param ? p_sat : 1.00f;
+            float w = 0.50f +
+                      0.28f * sinf(t_sec * rate * 3.8f - fi * 6.283185f + 0.5f * (float)i) +
+                      0.17f * sinf(t_sec * rate * 7.9f + (float)i * 2.31f) +
+                      0.13f * sinf(t_sec * rate * 13.7f - (float)i * 1.17f);
+            float heat = clamp_unit_float(w);
+            float h = base_h - 14.0f + 42.0f * heat;
+            float s = clamp_unit_float(base_s * (1.08f - 0.48f * heat * heat));
+            float v = clamp_unit_float(0.18f + 0.82f * heat * (0.45f + 0.55f * heat));
+            hsv_to_linear_rgb(h, s, v, &r, &g, &b);
+            break;
+        }
+        case FC03_EFFECT_PRISM: {
+            /* Full-spectrum rotating rainbow; parameter xy saturation selects Bright vs Pastel. */
+            float cycle_sec = 10.0f / rate;
+            float base_h = eff->has_color_param ? p_hue : 0.0f;
+            float sat = eff->has_color_param ? fmaxf(0.22f, fminf(1.0f, p_sat)) : 1.0f;
+            float h = base_h + (t_sec / cycle_sec) * 360.0f + fi * 360.0f;
+            hsv_to_linear_rgb(h, sat, 1.0f, &r, &g, &b);
+            break;
+        }
+        case FC03_EFFECT_OPAL: {
+            /* Pearlescent pastel iridescent shimmer; centers iridescent band on custom color when set. */
+            float h;
+            float sat;
+            if (eff->has_color_param) {
+                float drift = sinf(t_sec * rate * 1.1f + fi * 6.283185f) * 38.0f +
+                              sinf(t_sec * rate * 0.55f - fi * 12.56637f) * 14.0f;
+                h = p_hue + drift;
+                sat = fmaxf(0.18f, fminf(0.75f, p_sat * 0.72f));
+            } else {
+                static const float opal_hues[5] = {185.0f, 265.0f, 332.0f, 30.0f, 152.0f};
+                float pos = t_sec * rate * 0.35f + fi * 2.5f;
+                float p_wrap = fmodf(pos, 5.0f);
+                if (p_wrap < 0.0f) p_wrap += 5.0f;
+                size_t idx = (size_t)p_wrap % 5;
+                size_t next = (idx + 1) % 5;
+                float frac = p_wrap - floorf(p_wrap);
+                float h0 = opal_hues[idx];
+                float h1 = opal_hues[next];
+                float dh = h1 - h0;
+                if (dh > 180.0f) dh -= 360.0f;
+                if (dh < -180.0f) dh += 360.0f;
+                h = h0 + dh * frac;
+                sat = 0.45f;
+            }
+            float sheen = 0.62f + 0.38f * (0.5f + 0.5f * sinf(t_sec * rate * 1.9f + fi * 12.56637f));
+            hsv_to_linear_rgb(h, sat, sheen, &r, &g, &b);
+            break;
+        }
+        case FC03_EFFECT_SPARKLE: {
+            /* Dim ambient glow in exact custom color with crisp individual-LED starlight flashes. */
+            float br = eff->has_color_param ? pr : 1.0f;
+            float bg = eff->has_color_param ? pg : 0.88f;
+            float bb = eff->has_color_param ? pb : 0.72f;
+            float phase = t_sec * rate * (2.1f + 0.37f * (float)((i * 7 + 3) % 11)) + (float)i * 2.41f;
+            float s = sinf(phase);
+            float tw = 0.0f;
+            if (s > 0.0f) {
+                float s2 = s * s;
+                float s4 = s2 * s2;
+                tw = s4 * s4 * s2;
+            }
+            float base_v = 0.24f + 0.08f * sinf(t_sec * rate * 0.9f + fi * 6.283185f);
+            r = clamp_unit_float(br * base_v + (0.55f + 0.45f * br) * tw);
+            g = clamp_unit_float(bg * base_v + (0.55f + 0.45f * bg) * tw);
+            b = clamp_unit_float(bb * base_v + (0.55f + 0.45f * bb) * tw);
+            break;
+        }
+        case FC03_EFFECT_GLISTEN: {
+            /* Silky metallic shimmering wave with specular glints; 100% centered on custom color. */
+            float base_h = eff->has_color_param ? p_hue : 40.0f;
+            float base_s = eff->has_color_param ? p_sat : 0.65f;
+            float wave = 0.5f + 0.5f * sinf(t_sec * rate * 1.6f - fi * 6.283185f);
+            float sh = sinf(t_sec * rate * 3.8f + (float)i * 2.13f);
+            float glint = 0.0f;
+            if (sh > 0.0f) {
+                float sh2 = sh * sh;
+                glint = sh2 * sh2 * sh2 * 0.55f;
+            }
+            float h = base_h - 10.0f + 22.0f * wave;
+            float s = clamp_unit_float(base_s * (1.0f - 0.55f * glint));
+            float v = clamp_unit_float(0.38f + 0.34f * wave + glint);
+            hsv_to_linear_rgb(h, s, v, &r, &g, &b);
+            break;
+        }
+        case FC03_EFFECT_UNDERWATER: {
+            /* Undulating underwater caustic waves; honors custom color when provided. */
+            float caustic = 0.42f + 0.58f * (0.5f + 0.5f * sinf(t_sec * rate * 2.3f - fi * 12.56637f));
+            if (eff->has_color_param) {
+                float h = p_hue + 26.0f * sinf(t_sec * rate * 0.9f + fi * 6.283185f);
+                float s = clamp_unit_float(p_sat * (0.85f + 0.15f * (1.0f - caustic)));
+                hsv_to_linear_rgb(h, s, caustic, &r, &g, &b);
+            } else {
+                static const float water_stops[4][3] = {
+                    {0.00f, 0.14f, 0.85f}, /* deep ocean blue */
+                    {0.00f, 0.48f, 1.00f}, /* cerulean */
+                    {0.02f, 0.85f, 0.88f}, /* turquoise */
+                    {0.05f, 0.92f, 0.56f}, /* seafoam teal */
+                };
+                float pos = t_sec * rate * 0.32f + fi * 4.0f + 0.45f * sinf(t_sec * rate * 0.9f + fi * 6.283185f);
+                sample_linear_palette(water_stops, 4, pos, &r, &g, &b);
+                r *= caustic; g *= caustic; b *= caustic;
+            }
+            break;
+        }
+        case FC03_EFFECT_COSMOS: {
+            /* Deep space nebula drift + pinpoint starlight; honors custom color when provided. */
+            float stw = sinf(t_sec * rate * 3.1f + (float)i * 3.71f);
+            float star = 0.0f;
+            if (stw > 0.0f) {
+                float w2 = stw * stw;
+                float w4 = w2 * w2;
+                float w8 = w4 * w4;
+                star = w8 * w4 * w2 * 0.72f;
+            }
+            float v = 0.32f + 0.50f * (0.5f + 0.5f * sinf(t_sec * rate * 1.1f + fi * 6.283185f));
+            if (eff->has_color_param) {
+                float h = p_hue + 38.0f * sinf(t_sec * rate * 0.65f + fi * 6.283185f);
+                hsv_to_linear_rgb(h, p_sat, v, &r, &g, &b);
+            } else {
+                static const float cosmos_stops[4][3] = {
+                    {0.10f, 0.04f, 0.62f}, /* deep indigo */
+                    {0.38f, 0.05f, 0.88f}, /* cosmic violet */
+                    {0.82f, 0.08f, 0.68f}, /* nebula magenta */
+                    {0.08f, 0.48f, 0.92f}, /* starlight blue-cyan */
+                };
+                float pos = t_sec * rate * 0.24f + fi * 4.0f;
+                sample_linear_palette(cosmos_stops, 4, pos, &r, &g, &b);
+                r *= v; g *= v; b *= v;
+            }
+            r = clamp_unit_float(r + star);
+            g = clamp_unit_float(g + star * 0.95f);
+            b = clamp_unit_float(b + star);
+            break;
+        }
+        case FC03_EFFECT_SUNBEAM: {
+            /* Smooth sweeping sunbeam spotlight waves; 100% centered on custom color when set. */
+            float base_h = eff->has_color_param ? p_hue : 40.0f;
+            float base_s = eff->has_color_param ? p_sat : 0.78f;
+            float beam1 = 0.5f + 0.5f * cosf(fi * 6.283185f - t_sec * rate * 1.25f);
+            float beam2 = 0.5f + 0.5f * cosf(fi * 12.56637f + t_sec * rate * 0.75f);
+            float beam = 0.75f * (beam1 * beam1) + 0.25f * (beam2 * beam2);
+            float h = base_h - 10.0f + 22.0f * beam;
+            float s = clamp_unit_float(base_s * (1.0f - 0.42f * beam));
+            float v = clamp_unit_float(0.24f + 0.76f * beam);
+            hsv_to_linear_rgb(h, s, v, &r, &g, &b);
+            break;
+        }
+        case FC03_EFFECT_ENCHANT: {
+            /* Counter-rotating dreamy magical ribbons; 100% anchored on custom color when set. */
+            float r1 = 0.5f + 0.5f * sinf(fi * 6.283185f + t_sec * rate * 1.35f);
+            float r2 = 0.5f + 0.5f * sinf(fi * 12.56637f - t_sec * rate * 1.95f);
+            float glow = 0.42f + 0.58f * (0.60f * r1 + 0.40f * r2);
+            if (eff->has_color_param) {
+                float h = p_hue - 32.0f + 72.0f * r1 + 18.0f * (r2 - 0.5f);
+                float s = clamp_unit_float(p_sat * (0.78f + 0.22f * r2));
+                hsv_to_linear_rgb(h, s, glow, &r, &g, &b);
+            } else {
+                static const float enchant_stops[4][3] = {
+                    {0.96f, 0.16f, 0.56f}, /* fairy rose */
+                    {0.58f, 0.12f, 0.96f}, /* enchanted violet */
+                    {0.08f, 0.82f, 0.86f}, /* magical aqua */
+                    {0.88f, 0.20f, 0.84f}, /* soft magenta */
+                };
+                float pos = t_sec * rate * 0.34f + fi * 4.0f + 0.35f * sinf(t_sec * rate * 1.1f - fi * 6.283185f);
+                sample_linear_palette(enchant_stops, 4, pos, &r, &g, &b);
+                r *= glow; g *= glow; b *= glow;
+            }
+            break;
+        }
+        default: {
+            float cycle_sec = 10.0f / rate;
+            float sat = eff->has_color_param ? fmaxf(0.25f, p_sat) : 0.85f;
+            float h = (eff->has_color_param ? p_hue : 0.0f) + (t_sec / cycle_sec) * 360.0f + fi * 360.0f;
+            hsv_to_linear_rgb(h, sat, 1.0f, &r, &g, &b);
+            break;
+        }
+        }
+
+        pixels[i] = linear_rgb_to_output(r, g, b, bri_scale);
+    }
+}
+
+static void local_led_recompute_gradient_rgb_locked(local_led_gradient_runtime_t *state, uint8_t bri)
+{
+    state->bri = bri;
+    uint8_t color_bri = bri ? bri : 0xFE;
+    for (uint8_t i = 0; i < state->n_colors && i < FC03_MAX_COLORS; i++) {
+        rgb_t rgb = xy_to_rgb(state->colors[i].x, state->colors[i].y, color_bri);
+        state->colors[i].r = rgb.r;
+        state->colors[i].g = rgb.g;
+        state->colors[i].b = rgb.b;
+    }
 }
 
 static void local_led_dynamic_task(void *arg)
@@ -2387,7 +2860,10 @@ static void local_led_dynamic_task(void *arg)
     (void)arg;
 
     while (true) {
-        TickType_t now = xTaskGetTickCount();
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        int64_t now_us = esp_timer_get_time();
+        bool any_active = false;
         if (local_led_take_animation_lock()) {
             size_t led_count = local_led_total_pixel_count();
             rgb_t frame[ARGB_LED_COUNT];
@@ -2401,41 +2877,62 @@ static void local_led_dynamic_task(void *arg)
                     continue;
                 }
 
+                rgb_t live_pixels[ARGB_ENDPOINT_LED_COUNT];
+                bool live_active = false;
+
+                if (s_local_render_mode[i] == LOCAL_RENDER_EFFECT &&
+                    s_local_effect_runtime[i].active) {
+                    if (s_local_effect_runtime[i].on) {
+                        render_effect_pixels(&s_local_effect_runtime[i],
+                                             now_us,
+                                             live_pixels,
+                                             slice_count);
+                        live_active = true;
+                        any_active = true;
+                    }
+                } else if (s_local_render_mode[i] == LOCAL_RENDER_GRADIENT &&
+                           s_local_gradient_runtime[i].active &&
+                           s_local_gradient_runtime[i].on) {
+                    local_led_gradient_runtime_t state = s_local_gradient_runtime[i];
+                    render_gradient_pixels(state.colors,
+                                           state.n_colors,
+                                           state.style,
+                                           state.scale,
+                                           local_dynamic_offset(&state, now_us),
+                                           true,
+                                           state.on,
+                                           live_pixels,
+                                           slice_count);
+                    live_active = true;
+                    any_active = true;
+                }
+
                 if (s_local_fade_runtime[i].active) {
-                    uint32_t elapsed_ms = (uint32_t)pdTICKS_TO_MS(now - s_local_fade_runtime[i].started_tick);
-                    float t = s_local_fade_runtime[i].duration_ms
-                        ? (float)elapsed_ms / (float)s_local_fade_runtime[i].duration_ms
-                        : 1.0f;
+                    int64_t elapsed_us = now_us - s_local_fade_runtime[i].started_us;
+                    if (elapsed_us < 0) {
+                        elapsed_us = 0;
+                    }
+                    float duration_us = (float)s_local_fade_runtime[i].duration_ms * 1000.0f;
+                    float t = duration_us > 0.0f ? ((float)elapsed_us / duration_us) : 1.0f;
                     if (t >= 1.0f) {
                         t = 1.0f;
                         s_local_fade_runtime[i].active = false;
+                    } else {
+                        any_active = true;
                     }
                     for (size_t led = 0; led < slice_count; led++) {
                         size_t pos = slice_start + led;
-                        frame[pos] = interpolate_rgb(s_local_fade_runtime[i].start[pos],
-                                                     s_local_fade_runtime[i].target[pos],
-                                                     t);
+                        rgb_t tgt = live_active ? live_pixels[led] : s_local_fade_runtime[i].target[pos];
+                        frame[pos] = interpolate_rgb(s_local_fade_runtime[i].start[pos], tgt, t);
                     }
                     frame_changed = true;
                     continue;
                 }
 
-                local_led_gradient_runtime_t state = s_local_gradient_runtime[i];
-                if (!state.active || !state.on) {
-                    continue;
+                if (live_active) {
+                    local_led_copy_endpoint_slice(frame, led_count, i, live_pixels, slice_count);
+                    frame_changed = true;
                 }
-                rgb_t pixels[ARGB_ENDPOINT_LED_COUNT];
-                render_gradient_pixels(state.colors,
-                                       state.n_colors,
-                                       state.style,
-                                       state.scale,
-                                       local_dynamic_offset(&state, now),
-                                       true,
-                                       state.on,
-                                       pixels,
-                                       slice_count);
-                local_led_copy_endpoint_slice(frame, led_count, i, pixels, slice_count);
-                frame_changed = true;
             }
 
             if (frame_changed) {
@@ -2444,28 +2941,54 @@ static void local_led_dynamic_task(void *arg)
                     ESP_LOGW(TAG, "local LED animation frame failed: %s", esp_err_to_name(err));
                 }
             }
+            if (!any_active && s_local_frame_timer && s_local_frame_timer_running) {
+                esp_timer_stop(s_local_frame_timer);
+                s_local_frame_timer_running = false;
+            }
             local_led_give_animation_lock();
         }
-        vTaskDelay(pdMS_TO_TICKS(LOCAL_DYNAMIC_FRAME_MS));
     }
 }
 
 static void local_led_ensure_dynamic_task(void)
 {
-    if (s_local_dynamic_task) {
-        return;
+    if (!s_local_dynamic_task) {
+        BaseType_t ok = xTaskCreate(local_led_dynamic_task,
+                                    "local_led_dyn",
+                                    4096,
+                                    NULL,
+                                    3,
+                                    &s_local_dynamic_task);
+        if (ok != pdPASS) {
+            ESP_LOGW(TAG, "failed to start local LED dynamic task");
+            s_local_dynamic_task = NULL;
+            return;
+        }
     }
 
-    BaseType_t ok = xTaskCreate(local_led_dynamic_task,
-                                "local_led_dyn",
-                                4096,
-                                NULL,
-                                1,
-                                &s_local_dynamic_task);
-    if (ok != pdPASS) {
-        ESP_LOGW(TAG, "failed to start local LED dynamic task");
-        s_local_dynamic_task = NULL;
+    if (!s_local_frame_timer) {
+        const esp_timer_create_args_t timer_args = {
+            .callback = local_led_frame_timer_cb,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "led_frame",
+        };
+        if (esp_timer_create(&timer_args, &s_local_frame_timer) != ESP_OK) {
+            ESP_LOGW(TAG, "failed to create local LED frame timer");
+            s_local_frame_timer = NULL;
+            return;
+        }
     }
+
+    if (local_led_take_animation_lock()) {
+        if (!s_local_frame_timer_running) {
+            if (esp_timer_start_periodic(s_local_frame_timer, LOCAL_DYNAMIC_FRAME_US) == ESP_OK) {
+                s_local_frame_timer_running = true;
+            }
+        }
+        local_led_give_animation_lock();
+    }
+    xTaskNotifyGive(s_local_dynamic_task);
 }
 
 static void local_led_stop_dynamic(uint8_t endpoint)
@@ -2478,6 +3001,8 @@ static void local_led_stop_dynamic(uint8_t endpoint)
         return;
     }
     s_local_gradient_runtime[idx].active = false;
+    s_local_effect_runtime[idx].active = false;
+    s_local_render_mode[idx] = LOCAL_RENDER_SOLID;
     local_led_give_animation_lock();
 }
 
@@ -2488,22 +3013,35 @@ static void local_led_update_dynamic_speed(uint8_t endpoint, uint8_t effect_spee
         return;
     }
 
-    local_led_gradient_runtime_t *state = &s_local_gradient_runtime[idx];
     if (!local_led_take_animation_lock()) {
         return;
     }
+
+    if (s_local_render_mode[idx] == LOCAL_RENDER_EFFECT &&
+        s_local_effect_runtime[idx].active) {
+        s_local_effect_runtime[idx].effect_speed = effect_speed;
+        bool active = s_local_effect_runtime[idx].on;
+        local_led_give_animation_lock();
+        if (active) {
+            local_led_ensure_dynamic_task();
+        }
+        return;
+    }
+
+    local_led_gradient_runtime_t *state = &s_local_gradient_runtime[idx];
     if (state->n_colors == 0) {
         local_led_give_animation_lock();
         return;
     }
 
-    TickType_t now = xTaskGetTickCount();
+    int64_t now_us = esp_timer_get_time();
     if (state->active && state->on) {
-        state->offset = local_dynamic_offset(state, now);
+        state->offset = local_dynamic_offset(state, now_us);
     }
     state->effect_speed = effect_speed;
-    state->started_tick = now;
+    state->started_us = now_us;
     state->active = state->on;
+    s_local_render_mode[idx] = LOCAL_RENDER_GRADIENT;
 
     bool active = state->active;
     local_led_give_animation_lock();
@@ -2512,10 +3050,245 @@ static void local_led_update_dynamic_speed(uint8_t endpoint, uint8_t effect_spee
     }
 }
 
+static void local_led_update_power_brightness(uint8_t endpoint,
+                                              bool on,
+                                              uint8_t bri,
+                                              bool has_fade,
+                                              uint16_t fade)
+{
+    uint8_t idx = 0;
+    light_state_t *st = NULL;
+    if (!get_light_state_for_endpoint(endpoint, &idx, &st)) {
+        return;
+    }
+
+    size_t led_count = local_led_total_pixel_count();
+    size_t slice_count = 0;
+    if (!local_led_slice_for_idx(idx, NULL, &slice_count)) {
+        return;
+    }
+
+    uint32_t fade_ms = local_fade_duration_ms(has_fade, fade);
+    int64_t now_us = esp_timer_get_time();
+
+    if (!local_led_take_animation_lock()) {
+        return;
+    }
+
+    local_render_mode_t mode = s_local_render_mode[idx];
+
+    if (mode == LOCAL_RENDER_EFFECT && s_local_effect_runtime[idx].active) {
+        s_local_effect_runtime[idx].on = on;
+        s_local_effect_runtime[idx].bri = bri;
+
+        rgb_t target_pixels[ARGB_ENDPOINT_LED_COUNT];
+        render_effect_pixels(&s_local_effect_runtime[idx], now_us, target_pixels, slice_count);
+
+        if (fade_ms == 0) {
+            s_local_fade_runtime[idx].active = false;
+            rgb_t frame[ARGB_LED_COUNT];
+            local_led_current_pixels_locked(frame, led_count);
+            local_led_copy_endpoint_slice(frame, led_count, idx, target_pixels, slice_count);
+            (void)local_led_show_pixels_now_locked(frame, led_count);
+        } else {
+            local_led_current_pixels_locked(s_local_fade_runtime[idx].start, led_count);
+            memcpy(s_local_fade_runtime[idx].target,
+                   s_local_fade_runtime[idx].start,
+                   led_count * sizeof(s_local_fade_runtime[idx].target[0]));
+            local_led_copy_endpoint_slice(s_local_fade_runtime[idx].target,
+                                          led_count,
+                                          idx,
+                                          target_pixels,
+                                          slice_count);
+            s_local_fade_runtime[idx].started_us = now_us;
+            s_local_fade_runtime[idx].duration_ms = fade_ms;
+            s_local_fade_runtime[idx].active = true;
+        }
+        bool need_task = on || fade_ms > 0;
+        local_led_give_animation_lock();
+        if (need_task) {
+            local_led_ensure_dynamic_task();
+        }
+        return;
+    }
+
+    if (mode == LOCAL_RENDER_GRADIENT && s_local_gradient_runtime[idx].n_colors > 0) {
+        local_led_gradient_runtime_t *grad = &s_local_gradient_runtime[idx];
+        bool was_dynamic = grad->active;
+        if (was_dynamic && grad->on) {
+            grad->offset = local_dynamic_offset(grad, now_us);
+            grad->started_us = now_us;
+        }
+        grad->on = on;
+        local_led_recompute_gradient_rgb_locked(grad, bri);
+
+        rgb_t target_pixels[ARGB_ENDPOINT_LED_COUNT];
+        render_gradient_pixels(grad->colors,
+                               grad->n_colors,
+                               grad->style,
+                               grad->scale,
+                               grad->offset,
+                               was_dynamic,
+                               grad->on,
+                               target_pixels,
+                               slice_count);
+
+        if (fade_ms == 0) {
+            s_local_fade_runtime[idx].active = false;
+            rgb_t frame[ARGB_LED_COUNT];
+            local_led_current_pixels_locked(frame, led_count);
+            local_led_copy_endpoint_slice(frame, led_count, idx, target_pixels, slice_count);
+            (void)local_led_show_pixels_now_locked(frame, led_count);
+        } else {
+            local_led_current_pixels_locked(s_local_fade_runtime[idx].start, led_count);
+            memcpy(s_local_fade_runtime[idx].target,
+                   s_local_fade_runtime[idx].start,
+                   led_count * sizeof(s_local_fade_runtime[idx].target[0]));
+            local_led_copy_endpoint_slice(s_local_fade_runtime[idx].target,
+                                          led_count,
+                                          idx,
+                                          target_pixels,
+                                          slice_count);
+            s_local_fade_runtime[idx].started_us = now_us;
+            s_local_fade_runtime[idx].duration_ms = fade_ms;
+            s_local_fade_runtime[idx].active = true;
+        }
+        bool need_task = (was_dynamic && on) || fade_ms > 0;
+        local_led_give_animation_lock();
+        if (need_task) {
+            local_led_ensure_dynamic_task();
+        }
+        return;
+    }
+
+    local_led_give_animation_lock();
+
+    rgb_t rgb = xy_to_rgb(st->x / 65535.0f, st->y / 65535.0f, on ? bri : 0);
+    esp_err_t err = local_led_start_solid_transition(endpoint, rgb, has_fade, fade);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "local LED solid power/bri update failed: %s", esp_err_to_name(err));
+    }
+}
+
+static void local_led_apply_effect_update(uint8_t endpoint,
+                                          uint8_t effect_id,
+                                          bool has_effect_speed,
+                                          uint8_t effect_speed,
+                                          bool has_color_param,
+                                          float param_x,
+                                          float param_y,
+                                          bool on,
+                                          uint8_t bri,
+                                          bool has_fade,
+                                          uint16_t fade)
+{
+    uint8_t idx = 0;
+    light_state_t *st = NULL;
+    if (!get_light_state_for_endpoint(endpoint, &idx, &st)) {
+        return;
+    }
+
+    size_t led_count = local_led_total_pixel_count();
+    size_t slice_count = 0;
+    if (!local_led_slice_for_idx(idx, NULL, &slice_count)) {
+        return;
+    }
+
+    uint32_t fade_ms = local_fade_duration_ms(has_fade, fade);
+    int64_t now_us = esp_timer_get_time();
+
+    if (effect_id == FC03_EFFECT_NONE) {
+        bool restore_gradient = false;
+        if (local_led_take_animation_lock()) {
+            s_local_effect_runtime[idx].active = false;
+            if (!has_color_param && s_local_gradient_runtime[idx].n_colors > 0) {
+                s_local_render_mode[idx] = LOCAL_RENDER_GRADIENT;
+                restore_gradient = true;
+            } else {
+                s_local_gradient_runtime[idx].active = false;
+                s_local_render_mode[idx] = LOCAL_RENDER_SOLID;
+            }
+            local_led_give_animation_lock();
+        }
+        if (restore_gradient) {
+            local_led_update_power_brightness(endpoint, on, bri, has_fade, fade);
+        } else {
+            rgb_t rgb = xy_to_rgb(st->x / 65535.0f, st->y / 65535.0f, on ? bri : 0);
+            (void)local_led_start_solid_transition(endpoint, rgb, has_fade, fade);
+        }
+        return;
+    }
+
+    if (!local_led_take_animation_lock()) {
+        return;
+    }
+
+    local_led_effect_runtime_t *eff = &s_local_effect_runtime[idx];
+    bool same_effect = (s_local_render_mode[idx] == LOCAL_RENDER_EFFECT &&
+                        eff->active &&
+                        eff->effect_id == effect_id);
+
+    eff->active = true;
+    eff->on = on;
+    eff->effect_id = effect_id;
+    eff->bri = bri;
+    if (has_effect_speed) {
+        eff->effect_speed = effect_speed;
+    } else if (!same_effect) {
+        eff->effect_speed = 128;
+    }
+    if (has_color_param) {
+        eff->has_color_param = true;
+        eff->param_x = param_x;
+        eff->param_y = param_y;
+    } else if (!same_effect) {
+        /* Switching to a different effect without xy/mirek resets to its native palette;
+         * same-effect speed-only updates preserve the active custom color parameter. */
+        eff->has_color_param = false;
+    }
+    if (!same_effect) {
+        eff->started_us = now_us;
+    }
+
+    s_local_gradient_runtime[idx].active = false;
+    s_local_render_mode[idx] = LOCAL_RENDER_EFFECT;
+
+    rgb_t target_pixels[ARGB_ENDPOINT_LED_COUNT];
+    render_effect_pixels(eff, now_us, target_pixels, slice_count);
+
+    if (fade_ms == 0) {
+        s_local_fade_runtime[idx].active = false;
+        rgb_t frame[ARGB_LED_COUNT];
+        local_led_current_pixels_locked(frame, led_count);
+        local_led_copy_endpoint_slice(frame, led_count, idx, target_pixels, slice_count);
+        (void)local_led_show_pixels_now_locked(frame, led_count);
+    } else {
+        local_led_current_pixels_locked(s_local_fade_runtime[idx].start, led_count);
+        memcpy(s_local_fade_runtime[idx].target,
+               s_local_fade_runtime[idx].start,
+               led_count * sizeof(s_local_fade_runtime[idx].target[0]));
+        local_led_copy_endpoint_slice(s_local_fade_runtime[idx].target,
+                                      led_count,
+                                      idx,
+                                      target_pixels,
+                                      slice_count);
+        s_local_fade_runtime[idx].started_us = now_us;
+        s_local_fade_runtime[idx].duration_ms = fade_ms;
+        s_local_fade_runtime[idx].active = true;
+    }
+
+    bool need_task = on || fade_ms > 0;
+    local_led_give_animation_lock();
+    if (need_task) {
+        local_led_ensure_dynamic_task();
+    }
+}
+
 static void local_led_show_gradient_update(uint8_t endpoint,
                                            const gradient_color_t *colors,
                                            uint8_t n_colors,
                                            bool on,
+                                           uint8_t bri,
                                            uint8_t style,
                                            uint8_t scale_raw,
                                            uint8_t offset_raw,
@@ -2537,16 +3310,17 @@ static void local_led_show_gradient_update(uint8_t endpoint,
 
     local_led_gradient_runtime_t *state = &s_local_gradient_runtime[idx];
     uint32_t fade_ms = local_fade_duration_ms(has_fade, fade);
-    TickType_t now = xTaskGetTickCount();
+    int64_t now_us = esp_timer_get_time();
     local_led_gradient_runtime_t snapshot = {
         .active = has_effect_speed && on,
         .on = on,
+        .bri = bri,
         .n_colors = n_colors,
         .style = style,
         .scale = (float)scale_raw / 8.0f,
         .offset = (float)offset_raw / 8.0f,
         .effect_speed = effect_speed,
-        .started_tick = now + pdMS_TO_TICKS(fade_ms),
+        .started_us = now_us + (int64_t)fade_ms * 1000LL,
     };
     memcpy(snapshot.colors, colors, n_colors * sizeof(colors[0]));
 
@@ -2565,6 +3339,8 @@ static void local_led_show_gradient_update(uint8_t endpoint,
         return;
     }
     *state = snapshot;
+    s_local_effect_runtime[idx].active = false;
+    s_local_render_mode[idx] = LOCAL_RENDER_GRADIENT;
     s_local_fade_runtime[idx].active = false;
     if (fade_ms == 0) {
         rgb_t frame[ARGB_LED_COUNT];
@@ -2584,7 +3360,7 @@ static void local_led_show_gradient_update(uint8_t endpoint,
                                       idx,
                                       target_pixels,
                                       slice_count);
-        s_local_fade_runtime[idx].started_tick = now;
+        s_local_fade_runtime[idx].started_us = now_us;
         s_local_fade_runtime[idx].duration_ms = fade_ms;
         s_local_fade_runtime[idx].active = true;
     }
@@ -2993,6 +3769,7 @@ static void emit_gradient_json(uint8_t endpoint,
                                    colors,
                                    n_colors,
                                    on,
+                                   bri,
                                    style,
                                    scale_raw,
                                    offset_raw,
@@ -3001,7 +3778,6 @@ static void emit_gradient_json(uint8_t endpoint,
                                    has_effect_speed,
                                    effect_speed);
     (void)fc03_flags;
-    (void)bri;
 #endif
 }
 
@@ -3273,7 +4049,7 @@ static void handle_fc03_multicolor_command(uint8_t endpoint, const uint8_t *data
                            n_colors,
                            colors,
                            st->on,
-                           st->bri,
+                           remembered_brightness(st),
                            style,
                            scale_raw,
                            offset_raw,
@@ -3281,12 +4057,35 @@ static void handle_fc03_multicolor_command(uint8_t endpoint, const uint8_t *data
                            fade,
                            has_effect_speed,
                            effect_speed);
+    } else if (has_effect) {
+#if ARGB_BACKEND == ARGB_BACKEND_LOCAL_LED
+        local_led_apply_effect_update(endpoint,
+                                      effect,
+                                      has_effect_speed,
+                                      effect_speed,
+                                      has_xy || has_mirek,
+                                      st->x / 65535.0f,
+                                      st->y / 65535.0f,
+                                      st->on,
+                                      remembered_brightness(st),
+                                      has_fade,
+                                      fade);
+#else
+        if (has_effect_speed) {
+            emit_effect_speed_update(endpoint, flags, has_fade, fade, effect_speed);
+        } else if (has_on || has_bri || has_mirek || has_xy) {
+            emit_state_json_internal(endpoint, "fc03", has_fade, fade, true, flags);
+        }
+#endif
     } else if (has_effect_speed) {
         emit_effect_speed_update(endpoint,
                                  flags,
                                  has_fade,
                                  fade,
                                  effect_speed);
+        if (has_on || has_bri) {
+            emit_state_json_internal(endpoint, "fc03", has_fade, fade, true, flags);
+        }
     } else if (has_on || has_bri || has_mirek || has_xy) {
         emit_state_json_internal(endpoint, "fc03", has_fade, fade, true, flags);
     }
